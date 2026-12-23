@@ -1,132 +1,239 @@
-# RailMaroc Polyglotte — Billetterie Ferroviaire (PostgreSQL 16 + Redis 7 + FastAPI)
+# 🚄 RailMaroc Polyglotte
 
-Projet universitaire complet et exécutable de billetterie ferroviaire inspiré du réseau ferroviaire marocain (Al Boraq, Atlas, TNR), illustrant une **architecture polyglotte** robuste contre les conditions de course et la surréservation.
+**Billetterie ferroviaire à haute concurrence : un même siège vendu tronçon par tronçon, sans jamais être vendu deux fois.**
+
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+
+Projet universitaire (module Bases de données NoSQL, Master Data & IA, INPT), inspiré du réseau ferroviaire marocain.
+
+[Le problème](#-le-problème) · [Architecture](#-architecture) · [Démarrage](#-démarrage-rapide) · [API](#-api) · [Benchmarks](#-benchmarks) · [Limites](#-limites-connues)
 
 ---
 
-## 1. Architecture & Répartition des Rôles
+## 🎯 Le problème
+
+Sur un train à plusieurs arrêts, un siège peut servir à plusieurs voyageurs, à condition que leurs trajets ne se chevauchent pas :
 
 ```text
-                    ┌──────────────────────────────┐
-                    │   Clients / Benchmark 500    │
-                    │     (HTTP / asyncio httpx)   │
-                    └──────────────┬───────────────┘
-                                   │
-                                   ▼
-                    ┌──────────────────────────────┐
-                    │       FastAPI (Python 3.12)  │
-                    │  psycopg_pool  +  redis-py   │
-                    └──────┬────────────────┬──────┘
-                           │                │
-         Verrous Lua + Cache-Aside          │   Transactions ACID + GiST
-                           ▼                ▼
-             ┌──────────────────┐   ┌───────────────────────┐
-             │     Redis 7      │   │     PostgreSQL 16     │
-             │  SET NX EX 120   │   │  btree_gist + int4range│
-             │  Scripts Lua     │   │  EXCLUDE USING gist   │
-             │  TTL Cache-Aside │   │  Source de vérité     │
-             └──────────────────┘   └───────────────────────┘
+Arrêts          1 Tanger      2 Kénitra     3 Rabat       4 Casa        5 Marrakech
+Voyageur A      ●───────────────────────────●                                          [1,3)  ✅
+Voyageur B                                  ●───────────────────────────●              [3,4)  ✅
+Voyageur C                    ●───────────────────────────●                            [2,4)  ❌ chevauche A et B
 ```
 
-### Justification SQL vs NoSQL
+Le système doit le garantir même quand des centaines d'acheteurs visent le même siège au même instant.
 
-| Besoin métier | Composant choisi | Raison technique |
-| :--- | :--- | :--- |
-| Intégrité absolue des billets et paiements | **PostgreSQL 16** | Transactions ACID, clés étrangères, contrainte `EXCLUDE USING gist` impossible à contourner. |
-| Anti-surréservation sur tronçons qui se chevauchent | **PostgreSQL 16** | Type natif `int4range(from_order, to_order, '[)')` et opérateur de chevauchement `&&` indexé par GiST. |
-| Blocage temporaire du panier (120 s) | **Redis 7** | Latence sub-milliseconde en mémoire, TTL natif (`EX`), scripts Lua atomiques mono-threadés. |
-| Lecture massive des disponibilités | **Redis 7** | Stratégie *Cache-Aside* avec index `avail_index:train:{id}` pour invalidation ciblée en `O(K)`. |
+## 💡 La solution : deux bases, deux rôles
 
----
+| | PostgreSQL 16 | Redis 7 |
+|---|---|---|
+| **Rôle** | Source de vérité | Absorber la contention et les lectures |
+| **Mécanisme** | `int4range` + `EXCLUDE USING gist` | Scripts Lua atomiques + *Cache-Aside* |
+| **Garantit** | Aucune double réservation confirmée | Blocage temporaire du siège (120 s) |
 
-## 2. Modélisation des Tronçons Semi-Ouverts `[from_order, to_order)`
+Si un verrou Redis expire ou disparaît, PostgreSQL refuse quand même la seconde réservation.
 
-Un train possède $N$ gares ordonnées ($1, 2, \dots, N$). Une réservation entre l'arrêt $A$ et l'arrêt $B$ ($A < B$) occupe la colonne générée stockée :
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -->|HTTP| API[FastAPI]
+    API -->|verrous Lua, cache| R[(Redis 7)]
+    API -->|transactions ACID| P[(PostgreSQL 16)]
+```
+
+### Parcours d'une réservation
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant R as Redis
+    participant P as PostgreSQL
+
+    C->>A: POST /bookings/lock
+    A->>R: ACQUIRE (tous les tronçons ou aucun)
+    A-->>C: lock_token (ou 409)
+    C->>A: POST /bookings/confirm
+    A->>R: VERIFY
+    Note over A: paiement simulé
+    A->>R: VERIFY (à nouveau)
+    A->>P: BEGIN : client, réservation, paiement : COMMIT
+    A->>R: invalidation du cache, puis RELEASE
+    A-->>C: 201 Confirmé
+```
+
+## 🔑 Points techniques
+
+### La contrainte d'exclusion
 
 ```sql
-segment_range int4range GENERATED ALWAYS AS (int4range(from_order, to_order, '[)')) STORED
+segment_range int4range
+    GENERATED ALWAYS AS (int4range(from_order, to_order, '[)')) STORED,
+
+CONSTRAINT excl_no_overlapping_seat_booking
+    EXCLUDE USING gist (
+        train_id WITH =,
+        seat_id WITH =,
+        segment_range WITH &&
+    ) WHERE (status = 'CONFIRMED')
 ```
 
-- **Tanger Ville [1] → Rabat Agdal [3]** génère `[1, 3)` (couvre `[1, 2)` et `[2, 3)`).
-- **Rabat Agdal [3] → Casa Voyageurs [4]** génère `[3, 4)` → `[1, 3) && [3, 4)` vaut **`FALSE`** (le siège est libre !).
-- **Kénitra [2] → Casa Voyageurs [4]** génère `[2, 4)` → `[1, 3) && [2, 4)` vaut **`TRUE`** → rejet immédiat par la contrainte `excl_no_overlapping_seat_booking` (`ExclusionViolation`).
+L'intervalle semi-ouvert `[a, b)` libère le siège à la gare d'arrivée : `[1,3)` et `[3,4)` ne se chevauchent pas. Des clés étrangères composites vers `train_stops` interdisent aussi les arrêts inexistants.
 
-Côté Redis, chaque tronçon unitaire possède sa clé canonique :
+### Les verrous Redis
+
+Un trajet `[1,3)` pose une clé par tronçon unitaire :
 
 ```text
-lock:train:{train_id}:seat:{seat_id}:seg:{seg_start}
+lock:train:1:seat:1:seg:1
+lock:train:1:seat:1:seg:2
 ```
 
-L'acquisition tout-ou-rien (`ACQUIRE_SEGMENTS_LOCK_LUA`) et la libération sécurisée (`RELEASE_SEGMENTS_LOCK_LUA`) s'exécutent dans des **scripts Lua atomiques** qui vérifient le `lock_token` avant tout `DEL`.
+| Script Lua | Rôle |
+|---|---|
+| `ACQUIRE` | Verrouille tous les tronçons, ou aucun |
+| `VERIFY` | Vérifie que le jeton possède toujours chaque tronçon |
+| `RELEASE` | Supprime uniquement les clés portant le bon jeton |
 
----
+### Le cache
 
-## 3. Lancement Rapide (Docker Compose)
+- Clé `avail:train:{t}:from:{a}:to:{b}`, TTL de 45 s.
+- Index `avail_index:train:{t}`, pour éviter la commande `KEYS *`.
+- **Invalidation ciblée** : seuls les trajets en cache qui chevauchent la réservation sont supprimés.
+- Les sièges verrouillés sont retirés à chaque lecture (`MGET`), même en cas de *cache hit*.
+
+## 🚀 Démarrage rapide
+
+**Prérequis :** Docker avec Docker Compose. Les ports 5432, 6379 et 8000 doivent être libres (ils sont modifiables dans `.env`).
 
 ```bash
-# 1. Copier la configuration d'environnement
+git clone https://github.com/BEXXISSAM/railmaroc-polyglotte-ticketing.git
+cd railmaroc-polyglotte-ticketing
 cp .env.example .env
 
-# 2. Démarrer PostgreSQL 16, Redis 7 et FastAPI
 docker compose up --build -d
-
-# 3. Vérifier l'état de santé des services
-curl http://localhost:8000/health
-
-# 4. Peupler la base (11 gares, 15 trains, 200 sièges/train, tarifs)
 docker compose exec api python scripts/seed.py
-
-# 5. Lancer les benchmarks (500 acheteurs simultanés + 1 000 lectures cache)
-docker compose exec api python scripts/benchmark_500.py
+curl http://localhost:8000/health
 ```
 
-Documentation interactive Swagger : `http://localhost:8000/docs`
+Documentation interactive : <http://localhost:8000/docs>
 
-### Tester la contrainte PostgreSQL GiST seule (sans Redis)
+Le jeu de données contient 14 gares, 15 trains (Al Boraq, Atlas, TNR), 200 sièges par train et les tarifs par tronçon.
+
+Pour repartir d'une base vide (nécessaire après une modification de `db/init.sql`) :
 
 ```bash
-docker compose exec api python scripts/benchmark_500.py --buyers 500 --skip-redis-lock
+docker compose down -v
 ```
 
----
+## 📡 API
 
-## 4. Endpoints FastAPI
+| Méthode | Route | Description |
+|---|---|---|
+| `GET` | `/health` | État et latence de PostgreSQL et Redis |
+| `GET` | `/stations` | Liste des gares |
+| `GET` | `/trains` | Trains et arrêts ordonnés |
+| `GET` | `/trains/{train_id}/availability` | Sièges libres (`from_order`, `to_order`, `use_cache`) |
+| `POST` | `/bookings/lock` | Verrouille un siège et renvoie un `lock_token` |
+| `POST` | `/bookings/confirm` | Paie et confirme un siège verrouillé |
+| `POST` | `/bookings/direct` | Verrouillage, paiement et confirmation en un appel |
 
-| Méthode | Endpoint | Rôle |
-| :--- | :--- | :--- |
-| `GET` | `/health` | Vérifie la connexion et la latence PostgreSQL et Redis |
-| `GET` | `/stations` | Liste les gares du réseau ferroviaire marocain |
-| `GET` | `/trains` | Liste les 15 trains avec leurs arrêts ordonnés |
-| `GET` | `/trains/{train_id}/availability?from_order=X&to_order=Y&use_cache=true` | Retourne les sièges libres (SQL + exclusion verrous Redis `MGET`), `cache_hit` et temps d'exécution en ms |
-| `POST` | `/bookings/lock` | Pose un verrou Redis atomique multi-tronçons et retourne `lock_token` |
-| `POST` | `/bookings/confirm` | Vérifie le token, simule le paiement, commit ACID SQL, invalide le cache et libère via Lua |
-| `POST` | `/bookings/direct` | Enchaîne tout le pipeline en un seul appel (utilisé par le benchmark) |
+### Exemple
 
----
+```bash
+# 1. Sièges libres de l'arrêt 1 à l'arrêt 3
+curl "http://localhost:8000/trains/1/availability?from_order=1&to_order=3"
 
-## 5. Résultats Attendus du Benchmark
+# 2. Verrouiller le siège 1
+curl -X POST http://localhost:8000/bookings/lock \
+  -H "Content-Type: application/json" \
+  -d '{"train_id":1,"seat_id":1,"from_order":1,"to_order":3}'
 
-### Test A — 500 acheteurs simultanés sur 1 siège (`[1,4)` et `[3,5)`)
+# 3. Confirmer avec le jeton reçu
+curl -X POST http://localhost:8000/bookings/confirm \
+  -H "Content-Type: application/json" \
+  -d '{"lock_token":"<lock_token>","train_id":1,"seat_id":1,
+       "from_order":1,"to_order":3,
+       "customer_email":"voyageur@example.com","customer_name":"Voyageur Test"}'
+```
 
-- **Avec Redis Lua + PostgreSQL GiST** :
-  - `CONFIRMED_201` : **1**
-  - `REDIS_LOCK_CONFLICT` (HTTP 409) : **499**
-  - `SQL_EXCLUSION_VIOLATION` : **0** (Redis absorbe 100 % du pic avant même de solliciter la base SQL)
-  - Doublons en base PostgreSQL : **0**
-- **Avec `--skip-redis-lock` (filet SQL seul)** :
-  - `CONFIRMED_201` : **1**
-  - `SQL_EXCLUSION_VIOLATION` (HTTP 409) : **499**
-  - Doublons en base PostgreSQL : **0**
+| Code | `error_code` | Signification |
+|---|---|---|
+| 402 | `PAYMENT_FAILED` | Paiement refusé (simulation) |
+| 404 | `RESOURCE_NOT_FOUND` | Siège, tarif ou trajet introuvable |
+| 409 | `REDIS_LOCK_CONFLICT` | Siège en cours d'achat |
+| 409 | `LOCK_EXPIRED_OR_INVALID` | Verrou expiré ou jeton invalide |
+| 409 | `SQL_EXCLUSION_VIOLATION` | Siège déjà réservé sur un tronçon commun |
 
-### Test B — 1 000 requêtes de disponibilité (`use_cache=false` vs `true`)
+## 📊 Benchmarks
 
-- Facteur d'accélération typique sur une instance locale : **×2 à ×6** sur la latence moyenne et le débit global, grâce au contournement de l'agrégation SQL `JOIN segment_fares` + `NOT EXISTS` à chaque lecture.
+> ⚠️ Le script supprime les réservations existantes sur les sièges testés. À lancer uniquement sur une base de développement.
 
----
+```bash
+docker compose exec api python scripts/benchmark_500.py
 
-## 6. Limites Connues & Pistes de Production
+# Contrainte PostgreSQL seule, sans verrou Redis
+docker compose exec api python scripts/benchmark_500.py --skip-redis-lock
+```
 
-1. **Redis mono-nœud** : En production, un basculement Sentinel ou Cluster peut perdre un verrou non répliqué de façon asynchrone. La contrainte d'exclusion GiST PostgreSQL reste donc indispensable comme arbitre final (*defense in depth*).
-2. **Idempotence des paiements** : Un délai réseau entre la capture monétique (CMI) et le `COMMIT` SQL exige une clé d'idempotence persistée ainsi qu'un mécanisme de réconciliation / remboursement compensatoire.
-3. **Cache Stampede** : Lors de l'expiration simultanée d'une clé très populaire (`avail:train:1:from:1:to:4`), l'ajout d'un verrou *single-flight* ou d'un renouvellement probabiliste évite de frapper PostgreSQL en rafale.
-4. **Invalidation transactionnelle** : L'invalidation Redis s'exécute juste après le `COMMIT` ; le *Transactional Outbox Pattern* garantirait une invalidation même en cas de crash API entre le commit et l'appel Redis.
+Les chiffres ci-dessous viennent d'une exécution locale (tous les services sur la même machine) et varient d'une machine à l'autre.
+
+### Test A : 500 acheteurs pour un seul siège
+
+| Résultat | Valeur |
+|---|---|
+| Réservations confirmées | **1** |
+| Refusées par Redis | 481 |
+| Refusées par PostgreSQL | 18 |
+| Erreurs serveur | 0 |
+| **Chevauchements en base** | **0** |
+
+### Test B : 1 000 recherches, 50 clients simultanés
+
+| Indicateur | SQL direct | Cache Redis |
+|---|---|---|
+| Latence moyenne | 329,54 ms | 268,05 ms |
+| Latence p50 | 296,45 ms | 200,70 ms |
+| Latence p95 | 667,78 ms | 780,20 ms |
+| Débit | 148 req/s | 179 req/s |
+
+Le cache améliore la médiane et le débit, mais pas le p95 lors de cette exécution.
+
+## 📁 Structure
+
+```text
+├── app/
+│   ├── main.py                  # Routes FastAPI
+│   ├── config.py                # Variables d'environnement
+│   ├── database.py              # Pools PostgreSQL et Redis
+│   ├── models.py                # Schémas Pydantic
+│   └── services/
+│       ├── availability_service.py   # Recherche et cache
+│       ├── booking_service.py        # Réservation et transaction
+│       └── lua_scripts.py            # Verrous Redis
+├── db/init.sql                  # Schéma et contraintes
+├── scripts/
+│   ├── seed.py                  # Données de démonstration
+│   └── benchmark_500.py         # Tests de charge
+├── docker-compose.yml
+└── .env.example
+```
+
+## ⚠ Limites connues
+
+Ce projet est une démonstration, pas un système de production.
+
+- **Pas d'authentification**, CORS ouvert à toutes les origines, et l'option de test `skip_redis_lock` est accessible publiquement.
+- **Paiement simulé.** Un vrai prestataire exigerait des clés d'idempotence et un mécanisme de remboursement.
+- **Redis mono-nœud.** Des verrous peuvent être perdus lors d'une panne ; la contrainte PostgreSQL reste l'arbitre final.
+- **Invalidation après `COMMIT`.** Un arrêt de l'API entre les deux laisse un cache périmé jusqu'à son expiration (*transactional outbox* comme piste).
+- **Cache stampede** possible à l'expiration d'une clé très demandée.
+
+## 👤 Auteur
+
+**Issam Belhaj** · [@BEXXISSAM](https://github.com/BEXXISSAM)
