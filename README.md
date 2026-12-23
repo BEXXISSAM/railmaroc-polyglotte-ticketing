@@ -234,6 +234,3 @@ Ce projet est une démonstration, pas un système de production.
 - **Invalidation après `COMMIT`.** Un arrêt de l'API entre les deux laisse un cache périmé jusqu'à son expiration (*transactional outbox* comme piste).
 - **Cache stampede** possible à l'expiration d'une clé très demandée.
 
-## 👤 Auteur
-
-**Issam Belhaj** · [@BEXXISSAM](https://github.com/BEXXISSAM)
