@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: railmaroc_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-railmaroc_ticketing}
+      POSTGRES_USER: ${POSTGRES_USER:-railmaroc_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-railmaroc_secret_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - synchronous_commit=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-railmaroc_user} -d ${POSTGRES_DB:-railmaroc_ticketing}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - railmaroc_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: railmaroc_redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - railmaroc_net
+
+  api:
+    build:
+      context: .
+      dockerfile: app/Dockerfile
+    container_name: railmaroc_api
+    restart: unless-stopped
+    env_file:
+      - .env.example
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-railmaroc_ticketing}
+      POSTGRES_USER: ${POSTGRES_USER:-railmaroc_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-railmaroc_secret_password}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_DB: ${REDIS_DB:-0}
+      REDIS_LOCK_TTL_SECONDS: ${REDIS_LOCK_TTL_SECONDS:-120}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-45}
+      DEFAULT_PAYMENT_DELAY_MS: ${DEFAULT_PAYMENT_DELAY_MS:-150}
+      DB_POOL_MIN_SIZE: ${DB_POOL_MIN_SIZE:-10}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-60}
+      REDIS_MAX_CONNECTIONS: ${REDIS_MAX_CONNECTIONS:-150}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - railmaroc_net
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  railmaroc_net:
+    driver: bridge
